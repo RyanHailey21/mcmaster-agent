@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import urllib.parse
 import urllib.request
 import time
 import re
@@ -18,6 +19,17 @@ from typing import Optional
 from bs4 import BeautifulSoup
 
 DEVTOOLS_TIMEOUT_S = 2.0
+
+# McMaster renders product pages with JavaScript after the load event. Poll until the page is ready instead of
+# reading it after a fixed wait: a page read too early looks like a part with no specs or no CAD model.
+PAGE_TIMEOUT_S = 15.0
+PAGE_POLL_S = 0.5
+# The CAD button may render after the spec table; give it this long before saying the part has no CAD model.
+CAD_BUTTON_GRACE_S = 5.0
+
+
+class ProductPageError(RuntimeError):
+    """The page for a part number did not turn into a readable product page."""
 
 
 def _debugger_address(sb) -> Optional[str]:
@@ -122,6 +134,7 @@ class ProductDetails:
     name: str
     url: str
     specs: dict = field(default_factory=dict)
+    warning: Optional[str] = None
 
 
 class McMasterBrowser:
@@ -349,9 +362,7 @@ class McMasterBrowser:
             click_into_category: Auto-navigate into subcategories to find products
             max_depth: Maximum number of category levels to drill into (default 2)
         """
-        encoded_query = query.replace(' ', '+')
-        url = f"https://www.mcmaster.com/{encoded_query}"
-        state = self.goto(url)
+        state = self.goto(self.get_search_url(query))
 
         # Category pages show tiles but not actual products with part numbers
         # Keep drilling down until we find real product listings
@@ -425,9 +436,64 @@ class McMasterBrowser:
             # Form not present or failed
             return html
 
+    @staticmethod
+    def _page_name(soup: BeautifulSoup) -> str:
+        """Product name from the page title; empty while loading and on McMaster's generic page for unknown parts."""
+        title = soup.find('title')
+        name = title.get_text(strip=True).replace(" | McMaster-Carr", "") if title else ""
+        return "" if name == "McMaster-Carr" else name
+
+    def _not_a_product_error(self, part_number: str, html: str) -> ProductPageError:
+        if self._is_blocked(html):
+            return ProductPageError(f"McMaster-Carr asks for a login to show part {part_number}; no data was read")
+        return ProductPageError(
+            f"No product page for part {part_number} after {PAGE_TIMEOUT_S:g} s: "
+            "the part number does not exist, or the page did not load"
+        )
+
+    def _wait_for_specs(self) -> tuple[str, dict]:
+        """Poll the open page until its spec table is complete (two equal reads in a row), a login prompt shows, or
+        PAGE_TIMEOUT_S passes. Returns the last HTML and specs read."""
+        deadline = time.monotonic() + PAGE_TIMEOUT_S
+        previous = None
+        while True:
+            html = self._sb.get_page_source()
+            specs = self._extract_specs(BeautifulSoup(html, 'html.parser'))
+            if (specs and specs == previous) or self._is_blocked(html) or time.monotonic() >= deadline:
+                return html, specs
+            previous = specs
+            time.sleep(PAGE_POLL_S)
+
+    def _wait_for_cad_button(self) -> tuple[bool, str]:
+        """Poll the open CDP page for the CAD format button. Returns (found, last HTML). Gives up when a loaded
+        product page has shown no button for CAD_BUTTON_GRACE_S, on a login prompt, or after PAGE_TIMEOUT_S."""
+        deadline = time.monotonic() + PAGE_TIMEOUT_S
+        loaded_at = None
+        while True:
+            if self._sb.cdp.evaluate(
+                """(function() {
+                    return !!document.querySelector('button[aria-label="Select CAD file type"]');
+                })()"""
+            ):
+                return True, ""
+            html = self._sb.cdp.get_page_source()
+            now = time.monotonic()
+            if loaded_at is None and self._has_spec_table(BeautifulSoup(html, 'html.parser')):
+                loaded_at = now
+            if (
+                self._is_blocked(html)
+                or now >= deadline
+                or (loaded_at is not None and now - loaded_at >= CAD_BUTTON_GRACE_S)
+            ):
+                return False, html
+            time.sleep(PAGE_POLL_S)
+
     def get_product(self, part_number: str) -> ProductDetails:
-        """Get full product details by part number."""
-        url = f"https://www.mcmaster.com/{part_number}"
+        """Get full product details by part number.
+
+        Raises ProductPageError when the part does not exist, the page does not load, or McMaster asks for a login.
+        """
+        url = self.get_product_url(part_number)
 
         if not self._sb:
             self.start()
@@ -436,29 +502,26 @@ class McMasterBrowser:
         self.ensure_logged_in()
 
         self._sb.open(url)
-        time.sleep(3)
-
-        html = self._sb.get_page_source()
+        time.sleep(1)
+        html, specs = self._wait_for_specs()
 
         # Handle additional login prompt if it appears
-        html = self._handle_login_prompt(html)
+        if self._is_blocked(html):
+            self._handle_login_prompt(html)
+            html, specs = self._wait_for_specs()
 
-        soup = BeautifulSoup(html, 'html.parser')
-
-        # Get product name from title
-        title_elem = soup.find('title')
-        name = ""
-        if title_elem:
-            name = title_elem.get_text(strip=True).replace(" | McMaster-Carr", "")
-
-        # Extract specs from spec table
-        specs = self._extract_specs(soup)
+        name = self._page_name(BeautifulSoup(html, 'html.parser'))
+        if not specs and (not name or self._is_blocked(html)):
+            raise self._not_a_product_error(part_number, html)
 
         return ProductDetails(
             part_number=part_number,
             name=name,
             url=url,
-            specs=specs
+            specs=specs,
+            warning=None if specs else (
+                f"The page showed no spec table within {PAGE_TIMEOUT_S:g} s; specs may exist on the page"
+            ),
         )
 
     def download_cad(
@@ -508,18 +571,20 @@ class McMasterBrowser:
         if not self._sb:
             self.start()
 
-        url = f"https://www.mcmaster.com/{part_num}"
+        url = self.get_product_url(part_num)
         self._sb.activate_cdp_mode(url)
-        time.sleep(3)
-
+        time.sleep(1)
 
         # Check if CAD model is available for this part
-        cad_available = self._sb.cdp.evaluate(
-            """(function() {
-                return !!document.querySelector('button[aria-label="Select CAD file type"]');
-            })()"""
-        )
+        cad_available, html = self._wait_for_cad_button()
         if not cad_available:
+            if self._is_blocked(html) or not self._has_spec_table(BeautifulSoup(html, 'html.parser')):
+                return {
+                    "success": False,
+                    "error": str(self._not_a_product_error(part_num, html)),
+                    "part_number": part_num,
+                    "url": url,
+                }
             return {
                 "success": False,
                 "error": f"No CAD model available for part {part_num} on McMaster-Carr",
@@ -770,9 +835,9 @@ class McMasterBrowser:
     @staticmethod
     def get_product_url(part_number: str) -> str:
         """Generate product URL."""
-        return f"https://www.mcmaster.com/{part_number}"
+        return f"https://www.mcmaster.com/{urllib.parse.quote(part_number, safe='')}"
 
     @staticmethod
     def get_search_url(query: str) -> str:
-        """Generate search URL."""
-        return f"https://www.mcmaster.com/{query.replace(' ', '+')}"
+        """Generate search URL. '#', '?', '%' and '+' are escaped: raw, they would cut off or change the query."""
+        return f"https://www.mcmaster.com/{urllib.parse.quote(query, safe='/ ').replace(' ', '+')}"
