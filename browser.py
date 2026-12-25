@@ -26,6 +26,10 @@ PAGE_TIMEOUT_S = 15.0
 PAGE_POLL_S = 0.5
 # The CAD button may render after the spec table; give it this long before saying the part has no CAD model.
 CAD_BUTTON_GRACE_S = 5.0
+# A search page fills in while it loads: read it no earlier than this, and only once two reads in a row agree.
+LISTING_MIN_S = 3.0
+# A titled search page without products after this long is a page of category tiles only.
+LISTING_GRACE_S = 5.0
 
 
 class ProductPageError(RuntimeError):
@@ -362,7 +366,15 @@ class McMasterBrowser:
             click_into_category: Auto-navigate into subcategories to find products
             max_depth: Maximum number of category levels to drill into (default 2)
         """
-        state = self.goto(self.get_search_url(query))
+        if not self._sb:
+            self.start()
+        self._sb.open(self.get_search_url(query))
+        state = self._wait_for_listing()
+
+        # A part number, or a query that matches one part, opens that part's page: it is the result
+        if state.page_type == 'product':
+            state.products = self._landed_product(state)
+            return state
 
         # Category pages show tiles but not actual products with part numbers
         # Keep drilling down until we find real product listings
@@ -405,8 +417,7 @@ class McMasterBrowser:
                             if re.search(r'/\d{4,5}[A-Z]{1,2}\d{1,3}(?:\?|$)', href, re.IGNORECASE):
                                 continue
                             tile.click()
-                            time.sleep(3)
-                            return self._analyze_page()
+                            return self._wait_for_listing()
                         except Exception:
                             continue
         except Exception:
@@ -463,6 +474,42 @@ class McMasterBrowser:
                 return html, specs
             previous = specs
             time.sleep(PAGE_POLL_S)
+
+    def _wait_for_listing(self) -> PageState:
+        """Poll the open search page until it is a product page, or its product list is complete (two equal reads in
+        a row, not before LISTING_MIN_S), a login prompt shows, a titled page has shown no products for
+        LISTING_GRACE_S, or PAGE_TIMEOUT_S passes. Returns the last state read; its page_type is 'home' when
+        McMaster never showed a results page."""
+        start = time.monotonic()
+        titled_at = None
+        previous = None
+        while True:
+            time.sleep(PAGE_POLL_S)
+            state = self._analyze_page()
+            now = time.monotonic()
+            if state.page_type == 'product' or self._is_blocked(state.raw_html) or now - start >= PAGE_TIMEOUT_S:
+                return state
+            if titled_at is None and state.page_type == 'search':
+                titled_at = now
+            current = (state.url, [p.part_number for p in state.products])
+            if state.products:
+                if current == previous and now - start >= LISTING_MIN_S:
+                    return state
+            elif titled_at is not None and now - titled_at >= LISTING_GRACE_S:
+                return state
+            previous = current
+
+    def _landed_product(self, state: PageState) -> list[ProductSummary]:
+        """The product whose page a search opened; empty when the URL does not carry its part number."""
+        match = re.search(r'/([1-9]\d{3,4}[A-Z]{1,2}\d{1,3})(?:[/?#]|$)', state.url, re.IGNORECASE)
+        if not match:
+            return []
+        part_num = match.group(1).upper()
+        return [ProductSummary(
+            part_number=part_num,
+            name=self._page_name(BeautifulSoup(state.raw_html, 'html.parser')),
+            url=self.get_product_url(part_num),
+        )]
 
     def _wait_for_cad_button(self) -> tuple[bool, str]:
         """Poll the open CDP page for the CAD format button. Returns (found, last HTML). Gives up when a loaded

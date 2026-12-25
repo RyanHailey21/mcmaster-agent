@@ -21,7 +21,7 @@ atexit.register(os.chdir, _original_working_dir)
 
 from mcp.server.mcpserver import MCPServer
 
-from browser import McMasterBrowser, ProductDetails
+from browser import PAGE_TIMEOUT_S, McMasterBrowser, PageState, ProductDetails
 
 
 # Worker pool: each worker thread owns one visible browser with its own profile slot (see browser.py), so up to
@@ -94,9 +94,9 @@ def _get_product_sync(part_number: str) -> ProductDetails:
     return _with_browser(lambda browser: browser.get_product(part_number))
 
 
-def _search_sync(query: str) -> list:
+def _search_sync(query: str) -> PageState:
     """Sync wrapper for search."""
-    return _with_browser(lambda browser: browser.search(query).products)
+    return _with_browser(lambda browser: browser.search(query))
 
 
 async def get_product_async(part_number: str) -> ProductDetails:
@@ -105,7 +105,7 @@ async def get_product_async(part_number: str) -> ProductDetails:
     return await loop.run_in_executor(_executor, _get_product_sync, part_number)
 
 
-async def search_async(query: str) -> list:
+async def search_async(query: str) -> PageState:
     """Async wrapper for search."""
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(_executor, _search_sync, query)
@@ -132,6 +132,30 @@ def format_product(product: ProductDetails) -> str:
     data = asdict(product)
     # Remove None values and empty dicts
     data = {k: v for k, v in data.items() if v is not None and v != {}}
+    return json.dumps(data, indent=2)
+
+
+def format_search(query: str, state: PageState) -> str:
+    """Format search results as JSON. An empty list always says why it is empty."""
+    data = {"query": query}
+    title = state.title.replace(" | McMaster-Carr", "")
+    if title and title != "McMaster-Carr":
+        data["page_title"] = title      # what McMaster took the query for; it widens or replaces unknown words
+    if state.products:
+        data["count"] = len(state.products)
+        data["results"] = [{"part_number": p.part_number, "name": p.name, "url": p.url} for p in state.products]
+        return json.dumps(data, indent=2)
+
+    if "Log in to view" in state.raw_html:
+        note = "McMaster-Carr asks for a login to show this page; no results were read."
+    elif state.page_type == "product":
+        note = "The search opened a single product page, but its part number could not be read. Open the URL."
+    elif state.page_type == "home" or not state.title:
+        note = (f"McMaster-Carr showed no results page within {PAGE_TIMEOUT_S:g} s: nothing matches the query, "
+                "or the page did not load. Try a different search term or open the URL directly.")
+    else:
+        note = "The page lists categories without part numbers. Use a narrower query or open the URL directly."
+    data.update(results=[], url=McMasterBrowser.get_search_url(query), note=note)
     return json.dumps(data, indent=2)
 
 
@@ -162,7 +186,7 @@ async def mcmaster_get_product(part_number: str) -> str:
 
 @server.tool(
     name="mcmaster_search",
-    description="Search McMaster-Carr and return product categories matching the query. Due to McMaster's JavaScript-heavy site, this returns category-level results. For specific products, you'll need a part number to use with mcmaster_get_product.",
+    description="Search McMaster-Carr and return product categories matching the query. Due to McMaster's JavaScript-heavy site, this returns category-level results. For specific products, you'll need a part number to use with mcmaster_get_product. page_title is the page McMaster opened for the query; a part number as the query returns that part.",
 )
 async def mcmaster_search(query: str) -> str:
     """Search McMaster-Carr and return product categories/results matching query.
@@ -175,29 +199,7 @@ async def mcmaster_search(query: str) -> str:
         return "Error: query is required"
 
     try:
-        products = await search_async(q)
-        if not products:
-            return json.dumps(
-                {
-                    "query": q,
-                    "results": [],
-                    "url": McMasterBrowser.get_search_url(q),
-                    "note": "No products found. Try a different search term or open the URL directly.",
-                },
-                indent=2,
-            )
-
-        return json.dumps(
-            {
-                "query": q,
-                "count": len(products),
-                "results": [
-                    {"part_number": p.part_number, "name": p.name, "url": p.url}
-                    for p in products
-                ],
-            },
-            indent=2,
-        )
+        return format_search(q, await search_async(q))
     except Exception as e:
         return f"Error: {str(e)}"
 
