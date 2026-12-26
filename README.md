@@ -101,7 +101,9 @@ The search automatically navigates through McMaster's category structure to find
 }
 ```
 
-**Returns:** List of products with part numbers and names (up to 50).
+**Returns:** List of products with part numbers and names. Parts from a product table also carry `specs`: their row's
+size, pack and price. At most `max_results` parts are listed (default 50); when the page holds more, `parts_on_page`
+and `note` say so.
 
 ```json
 {

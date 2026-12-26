@@ -127,6 +127,9 @@ async def download_cad_async(part_number: str, file_format: str = "3-D STEP", ou
     return await loop.run_in_executor(_executor, _download_cad_sync, part_number, file_format, output_dir)
 
 
+MAX_RESULTS = 50        # parts mcmaster_search lists unless asked for more
+
+
 def format_product(product: ProductDetails) -> str:
     """Format product info as JSON."""
     data = asdict(product)
@@ -135,16 +138,23 @@ def format_product(product: ProductDetails) -> str:
     return json.dumps(data, indent=2)
 
 
-def format_search(query: str, state: PageState) -> str:
-    """Format search results as JSON. An empty list always says why it is empty."""
+def format_search(query: str, state: PageState, max_results: int = MAX_RESULTS) -> str:
+    """Format search results as JSON. An empty list always says why it is empty, a cut one that it is cut."""
     data = {"query": query}
     title = state.title.replace(" | McMaster-Carr", "")
     if title and title != "McMaster-Carr":
         data["page_title"] = title      # what McMaster took the query for; it widens or replaces unknown words
     if state.products:
-        data["count"] = len(state.products)
-        data["results"] = [{"part_number": p.part_number, "name": p.name, "url": p.url} for p in state.products]
-        return json.dumps(data, indent=2)
+        shown = state.products[:max_results]
+        data["count"] = len(shown)
+        if len(shown) < len(state.products):
+            data["parts_on_page"] = len(state.products)
+            data["note"] = (f"Only the first {len(shown)} of the {len(state.products)} parts on the page are listed. "
+                            "Raise max_results or narrow the query (size, length, material).")
+        data["results"] = [
+            {"part_number": p.part_number, "name": p.name, "url": p.url, **({"specs": p.specs} if p.specs else {})}
+            for p in shown]
+        return json.dumps(data, ensure_ascii=False)     # one line: indented specs double the answer's length
 
     if "Log in to view" in state.raw_html:
         note = "McMaster-Carr asks for a login to show this page; no results were read."
@@ -186,20 +196,23 @@ async def mcmaster_get_product(part_number: str) -> str:
 
 @server.tool(
     name="mcmaster_search",
-    description="Search McMaster-Carr and return product categories matching the query. Due to McMaster's JavaScript-heavy site, this returns category-level results. For specific products, you'll need a part number to use with mcmaster_get_product. page_title is the page McMaster opened for the query; a part number as the query returns that part.",
+    description="Search McMaster-Carr and return product categories matching the query. Due to McMaster's JavaScript-heavy site, this returns category-level results. For specific products, you'll need a part number to use with mcmaster_get_product. page_title is the page McMaster opened for the query; a part number as the query returns that part. Parts from a product table carry specs (size, pack, price); if the page holds more parts than max_results, parts_on_page says how many.",
 )
-async def mcmaster_search(query: str) -> str:
+async def mcmaster_search(query: str, max_results: int = MAX_RESULTS) -> str:
     """Search McMaster-Carr and return product categories/results matching query.
 
     Args:
         query: Search query (e.g., 'ball valve', 'motorized actuator', 'brass fitting')
+        max_results: Most parts to list (default 50)
     """
     q = query.strip()
     if not q:
         return "Error: query is required"
+    if max_results < 1:
+        return "Error: max_results must be at least 1"
 
     try:
-        return format_search(q, await search_async(q))
+        return format_search(q, await search_async(q), max_results)
     except Exception as e:
         return f"Error: {str(e)}"
 
