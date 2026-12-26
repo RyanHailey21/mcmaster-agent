@@ -129,6 +129,7 @@ class ProductSummary:
     part_number: str
     name: str = ""
     url: str = ""
+    specs: dict = field(default_factory=dict)       # its row of the product table: size, pack, price
 
 
 @dataclass
@@ -830,12 +831,12 @@ class McMasterBrowser:
         1. Link hrefs (e.g., href="/47865K23")
         2. Image srcset URLs (e.g., 47865k23p3-c03a-digital.png)
 
-        We collect from all sources and deduplicate.
+        We collect from all sources and deduplicate. A part in a product table comes first, with its row's data.
         """
-        products = []
+        products = self._extract_table_products(soup)
         # McMaster part numbers: 4-5 digits, 1-2 uppercase letters, 1-3 digits
-        # Must start with non-zero digit (to filter out GUIDs)
-        part_number_pattern = re.compile(r'\b([1-9]\d{3,4}[A-Z]{1,2}\d{1,3})\b', re.IGNORECASE)
+        # Must start with non-zero digit and not be the first block of a GUID (41853bb0-1c2d-...)
+        part_number_pattern = re.compile(r'\b([1-9]\d{3,4}[A-Z]{1,2}\d{1,3})\b(?!-[0-9A-F]{4}-)', re.IGNORECASE)
 
         # Look for product links with part number patterns in href
         for link in soup.find_all('a', href=True):
@@ -876,8 +877,94 @@ class McMasterBrowser:
                 # Replace nameless entry with one that has a name
                 seen[p.part_number] = p
 
-        unique = list(seen.values())
-        return unique[:50]  # Return up to 50 products
+        return list(seen.values())
+
+    @staticmethod
+    def _cell_text(cell) -> str:
+        """A table cell's text on one line; '' for an empty cell (McMaster prints dashes there)."""
+        cell = copy(cell)
+        for br in cell.find_all('br'):
+            br.replace_with(' ')
+        text = re.sub(r'(\d)\x1f(?=\d+/\d)', r'\1 ', cell.get_text('\x1f'))      # 1 1/4 in two spans is not 11/4
+        text = ' '.join(text.replace('\x1f', '').split()).rstrip(' ,')
+        return '' if not text.strip('\u2014\u2013- ') else text
+
+    def _extract_table_products(self, soup: BeautifulSoup) -> list[ProductSummary]:
+        """The parts in McMaster's product tables, each named by its heading and group rows (material, thread size)
+        and carrying the cells of its row under their column headers.
+
+        One row can hold several parts (small pack, large pack), each in its own group of columns. A row that does
+        not line up with the header gives its parts a name but no specs: a missing size is better than a wrong one.
+        """
+        products = []
+        for table in soup.find_all('table'):
+            header_rows = [r for r in table.find_all('tr') if 'headerRow' in ' '.join(r.get('class', []))]
+            groups, labels = self._table_columns(header_rows)
+            heading = table.find_previous('h2')
+            title = self._cell_text(heading) if heading else ''
+            currency = next((m.group() for c in table.select('td[class*="priceCell"]')
+                             if (m := re.match(r'[^\d\s\u2014-]+', self._cell_text(c)))), '')
+            pivots = []     # (colspan, text) of the open group rows; an inner group spans fewer columns
+            for row in table.find_all('tr'):
+                cells = row.find_all('td', recursive=False)
+                if 'stackPivotRow' in ' '.join(row.get('class', [])) and cells:
+                    span = int(cells[0].get('colspan') or 1)
+                    pivots = [p for p in pivots if p[0] > span] + [(span, self._cell_text(cells[0]))]
+                    continue
+                parts = {}      # column -> part number
+                for i, cell in enumerate(cells):
+                    link = cell.find('a', href=re.compile(r'/[1-9]\d{3,4}[A-Z]{1,2}\d{1,3}(?:[/?#]|$)', re.IGNORECASE))
+                    if link and 'partNumber' in ' '.join(cell.get('class', [])):
+                        parts[i] = re.search(r'/([1-9]\d{3,4}[A-Z]{1,2}\d{1,3})(?:[/?#]|$)', link['href'],
+                                             re.IGNORECASE).group(1).upper()
+                if not parts:
+                    continue
+                aligned = len(cells) == len(labels) and all(
+                    (c.get('colspan') or '1') == '1' and (c.get('rowspan') or '1') == '1' for c in cells)
+                name = ', '.join(t for t in [title, *(text for _, text in pivots)] if t)
+                part_groups = [groups[i][0] for i in parts] if aligned else []
+                for column, part_num in parts.items():
+                    specs = {}
+                    # Two parts in one group of columns: which pack or price is whose cannot be told
+                    own = groups[column][0] if aligned and part_groups.count(groups[column][0]) == 1 else None
+                    if own is not None and groups[column][1]:
+                        specs['Pack'] = groups[column][1]
+                    for i, cell in enumerate(cells if aligned else []):
+                        group, group_label = groups[i]
+                        text = self._cell_text(cell)
+                        if i in parts or not text or (group in part_groups and group != own):
+                            continue
+                        if 'priceCell' in ' '.join(cell.get('class', [])):
+                            if own is None:
+                                continue
+                            label = ', '.join(t for t in ('Price', labels[i]) if t)
+                            text = currency + text if text[0].isdigit() else text
+                        elif group == own:
+                            label = labels[i]
+                        else:
+                            label = ' '.join(t for t in (group_label, labels[i]) if t)
+                        if label:
+                            specs[label] = text
+                    products.append(ProductSummary(
+                        part_number=part_num, name=name or part_num, url=self.get_product_url(part_num), specs=specs))
+        return products
+
+    def _table_columns(self, header_rows: list) -> tuple[list, list]:
+        """(groups, labels) of a product table's columns, without the leading picture column, which data rows do not
+        have: groups[i] = (index, text) of the top header cell over column i, labels[i] = its bottom header."""
+        if not header_rows:
+            return [], []
+        rows = []
+        for row in (header_rows[0], header_rows[-1]):
+            rows.append([(n, self._cell_text(th)) for n, th in enumerate(row.find_all('th', recursive=False))
+                         for _ in range(int(th.get('colspan') or 1))])
+        lead = sum('AboveStackPivot' in ' '.join(th.get('class', [])) for th in header_rows[-1].find_all('th'))
+        groups, labels = rows[0][lead:], [text for _, text in rows[1][lead:]]
+        if len(groups) != len(labels):
+            return [], []
+        if len(header_rows) == 1:
+            groups = [(n, '') for n, _ in groups]
+        return groups, labels
 
     @staticmethod
     def get_product_url(part_number: str) -> str:
