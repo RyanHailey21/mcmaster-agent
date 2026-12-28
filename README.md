@@ -132,7 +132,7 @@ Download authentic 3D CAD models (STEP, SolidWorks, IGES, SAT, etc.) or 2D drawi
 
 **Parameters:**
 - `part_number` (string, required): McMaster-Carr part number (e.g., `'91290A115'`, `'9414T11'`, `'1497K24'`).
-- `file_format` (string, optional): Desired format. Defaults to `'3-D STEP'`. Supports `'3-D STEP'`, `'3-D SolidWorks'`, `'3-D IGES'`, `'3-D SAT'`, `'2-D DWG'`, `'2-D DXF'`, `'2-D PDF'`.
+- `file_format` (string, optional): Desired format. Defaults to `'3-D STEP'`. Supports `'3-D STEP'`, `'3-D SolidWorks'`, `'3-D IGES'`, `'3-D SAT'`, `'3-D PDF'`, `'2-D DWG'`, `'2-D DXF'`, `'2-D PDF'`. If the part is not offered in it, the answer lists `available_formats`.
 - `output_dir` (string, optional): Target directory path. Defaults to `./downloads`.
 
 **Returns:**
