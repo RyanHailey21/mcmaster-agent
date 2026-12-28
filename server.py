@@ -255,7 +255,8 @@ async def mcmaster_download_cad(
 
     Args:
         part_number: McMaster-Carr part number (e.g., '91290A115', '9414T11', '1497K24')
-        file_format: CAD format: '3-D STEP' (default), '3-D SolidWorks', '3-D IGES', '3-D SAT', '2-D DWG', '2-D DXF', '2-D PDF'
+        file_format: CAD format: '3-D STEP' (default), '3-D SolidWorks', '3-D IGES', '3-D SAT', '3-D PDF', '2-D DWG', '2-D DXF', '2-D PDF'.
+            A format the part is not offered in returns available_formats
         output_dir: Target directory path to save the CAD file (defaults to ./downloads)
     """
     part_num = part_number.strip()

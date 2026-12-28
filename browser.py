@@ -10,6 +10,7 @@ import time
 import re
 import hashlib
 import shutil
+import tempfile
 import threading
 import uuid
 from copy import copy
@@ -30,6 +31,52 @@ CAD_BUTTON_GRACE_S = 5.0
 LISTING_MIN_S = 3.0
 # A titled search page without products after this long is a page of category tiles only.
 LISTING_GRACE_S = 5.0
+
+
+# CAD formats: words that name one in a request or in McMaster's menu, its usual dimension, its file extensions.
+CAD_FORMATS = {
+    "STEP": (("step", "stp"), "3-D", (".step", ".stp")),
+    "SolidWorks": (("solidworks", "sldprt"), "3-D", (".sldprt", ".sldasm", ".slddrw")),
+    "IGES": (("iges", "igs"), "3-D", (".iges", ".igs")),
+    "SAT": (("sat", "acis"), "3-D", (".sat",)),
+    "EDRW": (("edrw", "edrawings"), "3-D", (".edrw", ".eprt", ".easm")),
+    "Parasolid": (("parasolid", "x_t"), "3-D", (".x_t", ".x_b")),
+    "DWG": (("dwg",), "2-D", (".dwg",)),
+    "DXF": (("dxf",), "2-D", (".dxf",)),
+    "PDF": (("pdf",), "2-D", (".pdf",)),
+}
+
+
+def cad_family(text: str) -> Optional[str]:
+    """The CAD_FORMATS key named in a request or a menu entry, or None."""
+    low = text.lower()
+    return next((k for k, (words, _, _) in CAD_FORMATS.items() if any(w in low for w in words)), None)
+
+
+def cad_dimension(text: str) -> Optional[str]:
+    """'2-D' or '3-D' when the text says so ('3-D PDF', '3d pdf'), or None."""
+    match = re.search(r'(?<!\d)([23])[-\s]?d(?![a-z])', text, re.IGNORECASE)
+    return f"{match.group(1)}-D" if match else None
+
+
+def cad_target(file_format: str) -> str:
+    """A requested format as McMaster writes it. A stated dimension is kept: a 3-D PDF is not a 2-D PDF."""
+    family = cad_family(file_format)
+    if family is None:
+        return file_format.strip()
+    return f"{cad_dimension(file_format) or CAD_FORMATS[family][1]} {family}"
+
+
+def pick_cad_option(target: str, options: list[str]) -> Optional[str]:
+    """The menu entry for a cad_target(), whatever its capitals; None when the part is not offered in that format."""
+    family = cad_family(target)
+    for option in options:
+        if family is None:
+            if target.lower() in option.lower():
+                return option
+        elif cad_family(option) == family and cad_dimension(option) == cad_dimension(target):
+            return option
+    return None
 
 
 class ProductPageError(RuntimeError):
@@ -338,6 +385,7 @@ class McMasterBrowser:
                 pass
             self._sb = None
         self._release_slot()
+        self._remove_staging()
 
     def __enter__(self):
         return self.start()
@@ -594,24 +642,7 @@ class McMasterBrowser:
         if not part_num:
             return {"success": False, "error": "Part number is required", "part_number": part_number}
 
-        # Normalize format name
-        fmt_lower = file_format.lower()
-        if "step" in fmt_lower or "stp" in fmt_lower:
-            format_target = "3-D STEP"
-        elif "solidworks" in fmt_lower or "sldprt" in fmt_lower:
-            format_target = "3-D SolidWorks"
-        elif "iges" in fmt_lower or "igs" in fmt_lower:
-            format_target = "3-D IGES"
-        elif "sat" in fmt_lower:
-            format_target = "3-D SAT"
-        elif "dwg" in fmt_lower:
-            format_target = "2-D DWG"
-        elif "dxf" in fmt_lower:
-            format_target = "2-D DXF"
-        elif "pdf" in fmt_lower:
-            format_target = "2-D PDF"
-        else:
-            format_target = file_format
+        format_target = cad_target(file_format)
 
         dest_dir = Path(output_dir).resolve() if output_dir else Path.cwd() / "downloads"
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -653,7 +684,18 @@ class McMasterBrowser:
             }
 
         # Select desired format
-        option_selector = f'li[id*="{format_target}"]'
+        options = self._cad_options()
+        option = pick_cad_option(format_target, options)
+        if options and option is None:
+            return {
+                "success": False,
+                "error": f"Part {part_num} is not offered as '{format_target}'",
+                "available_formats": options,
+                "part_number": part_num,
+                "url": url,
+            }
+        # Without a readable menu, look for the entry by name ('i': McMaster's capitals are not ours)
+        option_selector = f'li[id="{option}"]' if option else f'li[id*="{format_target}" i]'
         try:
             self._sb.cdp.click(option_selector)
             time.sleep(1.5)
@@ -665,63 +707,31 @@ class McMasterBrowser:
                 "url": url,
             }
 
-        # Download into a private staging folder, then move the file into dest_dir. Detecting "the new file" by
-        # diffing dest_dir was ambiguous when parallel workers downloaded into the same folder.
-        staging = dest_dir / f".mcmaster-dl-{uuid.uuid4().hex[:12]}"
-        staging.mkdir()
-        self._sb.cdp.set_download_path(str(staging))
-        files_before = set()
-
-        # Click the download button
+        # Download into a private folder, then move the file into dest_dir: "the new file" in dest_dir is ambiguous
+        # when parallel workers use it. The folder is not in dest_dir, since Chrome creates it again seconds after it
+        # was deleted, to write a downloads.htm of its own.
+        staging = Path(tempfile.mkdtemp(prefix="mcmaster-dl-"))
         try:
-            self._sb.cdp.click('button[class*="downloadButton"]')
-        except Exception as e:
-            shutil.rmtree(staging, ignore_errors=True)
-            return {
-                "success": False,
-                "error": f"Failed to click download button: {e}",
-                "part_number": part_num,
-                "url": url,
-            }
-
-        # Poll for completed download
-        downloaded_file = None
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            current_files = set(os.listdir(staging)) - files_before
-            complete_files = [
-                f for f in current_files
-                if not f.endswith('.crdownload')
-                and not f.endswith('.tmp')
-                and not f.endswith('.htm')
-                and not f.endswith('.html')
-            ]
-            if complete_files:
-                candidate = staging / complete_files[0]
-                try:
-                    size1 = candidate.stat().st_size
-                    time.sleep(0.5)
-                    size2 = candidate.stat().st_size
-                    if size1 == size2 and size1 > 0:
-                        downloaded_file = candidate
-                        break
-                except (OSError, FileNotFoundError):
-                    pass
-            time.sleep(0.5)
-
-        if downloaded_file and downloaded_file.exists():
-            final = dest_dir / downloaded_file.name
-            os.replace(downloaded_file, final)
-            downloaded_file = final
-        shutil.rmtree(staging, ignore_errors=True)
-
-        if not downloaded_file or not downloaded_file.exists():
-            return {
-                "success": False,
-                "error": f"Download timed out after {timeout} seconds",
-                "part_number": part_num,
-                "url": url,
-            }
+            self._sb.cdp.set_download_path(str(staging))
+            try:
+                self._sb.cdp.click('button[class*="downloadButton"]')
+            except Exception as e:
+                return {
+                    "success": False,
+                    "error": f"Failed to click download button: {e}",
+                    "part_number": part_num,
+                    "url": url,
+                }
+            staged = self._wait_for_download(staging, timeout)
+            if staged is None:
+                if self._is_blocked(self._sb.cdp.get_page_source()):
+                    error = f"McMaster-Carr asks for a login to download part {part_num}; no file was saved"
+                else:
+                    error = f"Download timed out after {timeout} seconds"
+                return {"success": False, "error": error, "part_number": part_num, "url": url}
+            downloaded_file = self._move_into(staged, dest_dir)
+        finally:
+            self._remove_staging(staging)
 
         # Calculate SHA-256
         h = hashlib.sha256()
@@ -730,7 +740,7 @@ class McMasterBrowser:
                 h.update(chunk)
         sha256_hash = h.hexdigest()
 
-        return {
+        result = {
             "success": True,
             "part_number": part_num,
             "format": format_target,
@@ -740,6 +750,71 @@ class McMasterBrowser:
             "sha256": sha256_hash,
             "url": url,
         }
+        family = cad_family(format_target)
+        extension = downloaded_file.suffix.lower()
+        if family and extension != ".zip" and extension not in CAD_FORMATS[family][2]:
+            result["warning"] = (f"Asked for {format_target}, but McMaster-Carr sent a "
+                                 f"'{downloaded_file.suffix}' file. Check it before use.")
+        return result
+
+    def _cad_options(self) -> list[str]:
+        """Ids of the entries in the open CAD format menu ('3-D STEP', ...); empty when the menu cannot be read."""
+        raw = self._sb.cdp.evaluate(
+            """JSON.stringify(Array.from(document.querySelectorAll('li[id]'), e => e.id))"""
+        )
+        try:
+            ids = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(ids, list):
+            return []
+        return [i for i in ids if cad_dimension(i) and '"' not in i and '\\' not in i]
+
+    def _remove_staging(self, *folders: Path) -> None:
+        """Delete these staging folders and, again, those of this browser's earlier downloads (see download_cad)."""
+        self._staging_used = [*getattr(self, "_staging_used", []), *folders]
+        for folder in self._staging_used:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    @staticmethod
+    def _wait_for_download(staging: Path, timeout: float) -> Optional[Path]:
+        """The finished file in staging, or None after timeout seconds."""
+        start_time = time.time()
+        while time.time() - start_time < timeout:
+            for name in os.listdir(staging):
+                if name.endswith(('.crdownload', '.tmp', '.htm', '.html')):
+                    continue
+                candidate = staging / name
+                try:
+                    size = candidate.stat().st_size
+                    time.sleep(0.5)
+                    if size > 0 and candidate.stat().st_size == size:
+                        return candidate
+                except OSError:
+                    pass
+            time.sleep(0.5)
+        return None
+
+    @staticmethod
+    def _move_into(source: Path, dest_dir: Path) -> Path:
+        """Move a download into dest_dir, replacing an earlier copy. A copy that is open in a CAD program cannot be
+        replaced on Windows: the new file then gets a number instead of being lost."""
+        part = dest_dir / f".{uuid.uuid4().hex[:12]}.part"      # source may be on another drive: copy, then rename
+        try:
+            shutil.move(source, part)
+            for n in range(1, 100):
+                final = dest_dir / (source.name if n == 1 else f"{source.stem} ({n}){source.suffix}")
+                if n > 1 and final.exists():
+                    continue
+                try:
+                    os.replace(part, final)
+                    return final
+                except PermissionError:
+                    if not final.exists():
+                        raise
+            raise PermissionError(f"Cannot write {source.name} into {dest_dir}")
+        finally:
+            part.unlink(missing_ok=True)
 
     def _analyze_page(self) -> PageState:
         """Analyze the current page and extract structured data."""
