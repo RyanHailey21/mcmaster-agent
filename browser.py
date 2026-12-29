@@ -10,9 +10,11 @@ import time
 import re
 import hashlib
 import shutil
+import socket
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -118,8 +120,11 @@ MAX_PROFILE_SLOTS = 32
 _slot_lock = threading.Lock()
 _slot_handles: dict = {}
 
-# SeleniumBase UC mode patches the chromedriver binary at startup; starting several at once can race on it.
+# SeleniumBase UC mode patches the chromedriver binary at startup; starting several at once can race on it. Each
+# client (Claude Code, Codex, ...) runs its own server process, so the threads' lock is joined by a file lock.
 _START_LOCK = threading.Lock()
+# Longer than a slow start (about 10 s, plus a chromedriver download); then start anyway rather than fail the call.
+START_LOCK_TIMEOUT_S = 90.0
 
 
 def _try_lock(fh) -> bool:
@@ -158,6 +163,24 @@ def release_profile_slot(profile: Path) -> None:
         fh = _slot_handles.pop(profile, None)
     if fh is not None:
         fh.close()          # closing the handle releases the lock
+
+
+@contextmanager
+def _start_turn(base: Path = DEFAULT_PROFILE_DIR):
+    """Hold the browser start for this thread, across all server processes. The OS frees it if the process dies."""
+    with _START_LOCK:
+        base.mkdir(parents=True, exist_ok=True)
+        with open(base / "start.lock", "a+") as fh:         # closing the handle releases the lock
+            deadline = time.monotonic() + START_LOCK_TIMEOUT_S
+            while not _try_lock(fh) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            yield
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 @dataclass
@@ -223,18 +246,17 @@ class McMasterBrowser:
                 self._claimed_slot = True
             # Use headless2 mode (newer, harder to detect) for headless operation
             # Use user_data_dir to persist cookies across sessions
-            if self.headless:
-                self._sb_context = SB(
-                    uc=True, headless2=True, test=True,
-                    user_data_dir=str(self._profile_dir)
-                )
-            else:
-                self._sb_context = SB(
-                    uc=True, headless=False, test=True,
-                    user_data_dir=str(self._profile_dir)
-                )
+            mode = {"headless2": True} if self.headless else {"headless": False}
             try:
-                with _START_LOCK:
+                with _start_turn():
+                    # Name the debugging port. Left to itself SeleniumBase takes 9222 whenever nothing answers there
+                    # yet, so two processes starting together both took it: the second Chrome could not bind it, and
+                    # its driver attached to the first Chrome. Both calls then drove one window and read each
+                    # other's parts.
+                    self._sb_context = SB(
+                        uc=True, test=True, user_data_dir=str(self._profile_dir),
+                        chromium_arg=f"--remote-debugging-port={_free_port()}", **mode
+                    )
                     self._sb = self._sb_context.__enter__()
             except Exception:
                 self._release_slot()
